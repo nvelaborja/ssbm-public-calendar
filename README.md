@@ -20,6 +20,6 @@ The [script](Code.js) is open source — feel free to adapt it for your own regi
 
 ## Notice something wrong?
 
-Reach out to n.velaborja@gmail.com and I'll get it fixed. Eventually.
+[Open an issue](https://github.com/nvelaborja/ssbm-public-calendar/issues/new) here on GitHub, or reach out to n.velaborja@gmail.com, and I'll get it fixed. Eventually.
 
 <3 Wasp
