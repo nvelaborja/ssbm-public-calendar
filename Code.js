@@ -409,7 +409,7 @@ function buildDescription_(startDate, endDate, region, subregion, city, organize
   lines.push("");
   lines.push(`This calendar is synced from the public smash calendar. Source: ${REPO_LINK}`);
   lines.push("");
-  lines.push(`Notice something wrong with this calendar? Reach out to ${CONTACT_EMAIL} and I'll get it fixed. Eventually.`);
+  lines.push(`Notice something wrong with this calendar? Open an issue at ${REPO_LINK}/issues/new or reach out to ${CONTACT_EMAIL} and I'll get it fixed. Eventually.`);
   lines.push("");
   lines.push(`<3 Wasp`);
 
