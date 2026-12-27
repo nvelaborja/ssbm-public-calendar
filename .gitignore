@@ -1,0 +1,7 @@
+# clasp login tokens must never be committed to a public repo
+.clasprc.json
+creds.json
+client_secret*.json
+.env
+.DS_Store
+node_modules/
