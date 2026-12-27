@@ -7,6 +7,10 @@
 //   3. Set a daily trigger: Triggers → Add Trigger →
 //      syncMeleeEvents → Time-driven → Day timer
 //
+// NEW SEASON CHECKLIST:
+//   Update SPREADSHEET_ID and SEASON_START, then add the old spreadsheet to the
+//   "Previous calendars" list in README.md
+//
 // IDEMPOTENCY STRATEGY:
 //   Since we have read-only access to the spreadsheet, we cannot
 //   store a CalendarEventID back to the sheet. Instead, "Tournament Name"
@@ -14,7 +18,8 @@
 //     1. Loads all existing events from the calendar into a name→event map
 //     2. For each sheet row: updates the matching event, or creates a new one
 //     3. Deletes any calendar events whose name is no longer in the sheet
-//        (handles tournaments that were removed or renamed)
+//        (handles tournaments that were removed or renamed). Events that start
+//        before SEASON_START are never loaded, updated or deleted.
 //
 //   IMPORTANT: Tournament names must be unique in the sheet. If two rows
 //   share the same tournament name, the second one will overwrite the first.
@@ -26,8 +31,8 @@
 
 // --- CONFIGURATION -----------------------------------------------------------
 
-const SPREADSHEET_LINK = "https://docs.google.com/spreadsheets/d/1xOWEAjfU_cpfhOoIH_axFZKv6qVUe4wB_meqE2Slh8w/edit?gid=1261054585#gid=1261054585";
-const SPREADSHEET_ID = "1xOWEAjfU_cpfhOoIH_axFZKv6qVUe4wB_meqE2Slh8w";
+const REPO_LINK      = "https://github.com/nvelaborja/ssbm-public-calendar";
+const SPREADSHEET_ID = "1DHQm5vcQ_U3bKB_NnXhnX-q2Nxn4TztbTxXCB_d2Wjk";
 const SHEET_NAME     = "View only Melee events";
 const CALENDAR_NAME  = "SSBM Public Calendar";
 const CONTACT_EMAIL  = "n.velaborja@gmail.com";
@@ -48,9 +53,11 @@ const EXPECTED_HEADERS = {
 // How far down to search for the header row before giving up
 const MAX_HEADER_SCAN_ROWS = 20;
 
-// How far into the past/future to scan when loading existing calendar events.
-// Events outside this window won't be touched.
-const CALENDAR_SCAN_YEARS_BACK    = 1;
+// Each spreadsheet only lists one season, so anything starting before it must be
+// left alone or the sync would delete the history of previous seasons.
+// Update this together with SPREADSHEET_ID every year.
+const SEASON_START = new Date(2027, 0, 1);
+
 const CALENDAR_SCAN_YEARS_FORWARD = 3;
 
 // -----------------------------------------------------------------------------
@@ -215,6 +222,13 @@ function syncMeleeEvents() {
         [startDate, endDate] = [endDate, startDate];
       }
 
+      // Events this old are never loaded back, so creating one would add a new copy on every run
+      if (startDate < SEASON_START) {
+        log_("WARN", `Row ${sheetRow}: Skipping "${tournament}" — starts before the season ` +
+                     `(${fmtDate_(startDate)}).`);
+        skipped++; return;
+      }
+
       // Google Calendar all-day events: end date must be the day AFTER the last day
       const calEndDate = new Date(endDate);
       calEndDate.setDate(calEndDate.getDate() + 1);
@@ -302,7 +316,7 @@ function syncMeleeEvents() {
 // ---- HELPERS ----------------------------------------------------------------
 
 /**
- * Loads all events from the calendar within the configured scan window
+ * Loads this season's all-day events from the calendar
  * into a map of { eventTitle → CalendarEvent }.
  *
  * If two calendar events share the same title (shouldn't happen in normal
@@ -310,12 +324,11 @@ function syncMeleeEvents() {
  */
 function loadCalendarEventsMap_(calendar) {
   const now    = new Date();
-  const past   = new Date(now.getFullYear() - CALENDAR_SCAN_YEARS_BACK,   now.getMonth(), now.getDate());
   const future = new Date(now.getFullYear() + CALENDAR_SCAN_YEARS_FORWARD, now.getMonth(), now.getDate());
 
   let events;
   try {
-    events = calendar.getEvents(past, future);
+    events = getSeasonEvents_(calendar, future);
   } catch (e) {
     log_("ERROR", `Failed to load events from calendar: ${e.message}`);
     return {};
@@ -334,6 +347,15 @@ function loadCalendarEventsMap_(calendar) {
   }
 
   return map;
+}
+
+/**
+ * getEvents() also returns events that merely overlap the range, so filter on
+ * the start date to keep late-December events from the previous season.
+ */
+function getSeasonEvents_(calendar, until) {
+  return calendar.getEvents(SEASON_START, until)
+    .filter(e => e.isAllDayEvent() && e.getAllDayStartDate() >= SEASON_START);
 }
 
 /**
@@ -385,7 +407,7 @@ function buildDescription_(startDate, endDate, region, subregion, city, organize
   if (startGG)   lines.push(`Bracket: ${startGG}`);
 
   lines.push("");
-  lines.push(`This calendar is synced from the public smash calendar: ${SPREADSHEET_LINK}`);
+  lines.push(`This calendar is synced from the public smash calendar. Source: ${REPO_LINK}`);
   lines.push("");
   lines.push(`Notice something wrong with this calendar? Reach out to ${CONTACT_EMAIL} and I'll get it fixed. Eventually.`);
   lines.push("");
@@ -475,7 +497,7 @@ function log_(level, message) {
 // ---- OPTIONAL: MANUAL RESET -------------------------------------------------
 
 /**
- * Deletes ALL events from the Melee calendar.
+ * Deletes this season's events from the Melee calendar.
  * Use this for a clean slate if something goes badly wrong.
  * After running this, syncMeleeEvents() will recreate everything from scratch.
  *
@@ -491,9 +513,8 @@ function resetCalendar() {
   }
 
   const cal    = calendars[0];
-  const past   = new Date(new Date().getFullYear() - 5, 0, 1);
   const future = new Date(new Date().getFullYear() + 5, 0, 1);
-  const events = cal.getEvents(past, future);
+  const events = getSeasonEvents_(cal, future);
 
   events.forEach(e => e.deleteEvent());
   log_("INFO", `Deleted ${events.length} event(s) from "${CALENDAR_NAME}".`);
