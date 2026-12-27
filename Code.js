@@ -2,7 +2,8 @@
 // MELEE EVENTS → GOOGLE CALENDAR SYNC
 // ============================================================
 // HOW TO USE:
-//   1. Open script.google.com → New Project → paste this file
+//   1. Open script.google.com → New Project → paste this file, then create a
+//      Google Calendar and set CALENDAR_ID and SPREADSHEET_ID below
 //   2. Run syncMeleeEvents() once manually to authorize & test
 //   3. Set a daily trigger: Triggers → Add Trigger →
 //      syncMeleeEvents → Time-driven → Day timer
@@ -22,7 +23,10 @@
 //        before SEASON_START are never loaded, updated or deleted.
 //
 //   IMPORTANT: Tournament names must be unique in the sheet. If two rows
-//   share the same tournament name, the second one will overwrite the first.
+//   share the same tournament name, only the last one is synced.
+//
+// FAILURES:
+//   Anything that needs attention throws, so Apps Script emails the trigger owner.
 //
 // EXPECTED COLUMNS (found by name, order doesn't matter):
 //   Tournament Name | Start Date | End Date | Week | Region |
@@ -34,7 +38,9 @@
 const REPO_LINK      = "https://github.com/nvelaborja/ssbm-public-calendar";
 const SPREADSHEET_ID = "1DHQm5vcQ_U3bKB_NnXhnX-q2Nxn4TztbTxXCB_d2Wjk";
 const SHEET_NAME     = "View only Melee events";
-const CALENDAR_NAME  = "SSBM Public Calendar";
+// Looked up by ID because another calendar could share the name.
+// Find yours under Calendar settings → Integrate calendar.
+const CALENDAR_ID    = "5fd0068893ffb45d19e8b6dbedb7572b66ea57a6aecbb8ed824a08904f720d2c@group.calendar.google.com";
 const CONTACT_EMAIL  = "n.velaborja@gmail.com";
 
 // The exact header text the script looks for (case-insensitive).
@@ -60,6 +66,11 @@ const SEASON_START = new Date(2027, 0, 1);
 
 const CALENDAR_SCAN_YEARS_FORWARD = 3;
 
+// A broken or half-loaded sheet looks like a mass cancellation, so one run refuses to delete
+// more than the larger of these two. Raise them temporarily if a large removal is intended.
+const MAX_DELETIONS          = 5;
+const MAX_DELETION_FRACTION  = 0.25;
+
 // -----------------------------------------------------------------------------
 
 /**
@@ -75,29 +86,26 @@ function syncMeleeEvents() {
   try {
     spreadsheet = SpreadsheetApp.openById(SPREADSHEET_ID);
   } catch (e) {
-    log_("FATAL", `Could not open spreadsheet ID "${SPREADSHEET_ID}". ` +
-                  `Verify the ID is correct and this script has been granted access. ` +
-                  `Error: ${e.message}`);
-    return;
+    fail_(`Could not open spreadsheet ID "${SPREADSHEET_ID}". ` +
+          `Verify the ID is correct and this script has been granted access. ` +
+          `Error: ${e.message}`);
   }
 
   // --- Find sheet ---
   const sheet = spreadsheet.getSheetByName(SHEET_NAME);
   if (!sheet) {
-    log_("FATAL", `Sheet "${SHEET_NAME}" not found. ` +
-                  `Available sheets: [${spreadsheet.getSheets().map(s => '"' + s.getName() + '"').join(", ")}]. ` +
-                  `Update SHEET_NAME in the config if the tab was renamed.`);
-    return;
+    fail_(`Sheet "${SHEET_NAME}" not found. ` +
+          `Available sheets: [${spreadsheet.getSheets().map(s => '"' + s.getName() + '"').join(", ")}]. ` +
+          `Update SHEET_NAME in the config if the tab was renamed.`);
   }
 
   // --- Locate header row dynamically ---
   const headerInfo = findHeaderRow_(sheet);
   if (!headerInfo) {
-    log_("FATAL", `Could not find a header row containing "${EXPECTED_HEADERS.TOURNAMENT}" ` +
-                  `in the first ${MAX_HEADER_SCAN_ROWS} rows of sheet "${SHEET_NAME}". ` +
-                  `Make sure a cell contains exactly "${EXPECTED_HEADERS.TOURNAMENT}" (case-insensitive). ` +
-                  `If the column was renamed, update EXPECTED_HEADERS.TOURNAMENT in the config.`);
-    return;
+    fail_(`Could not find a header row containing "${EXPECTED_HEADERS.TOURNAMENT}" ` +
+          `in the first ${MAX_HEADER_SCAN_ROWS} rows of sheet "${SHEET_NAME}". ` +
+          `Make sure a cell contains exactly "${EXPECTED_HEADERS.TOURNAMENT}" (case-insensitive). ` +
+          `If the column was renamed, update EXPECTED_HEADERS.TOURNAMENT in the config.`);
   }
 
   const { headerRowIndex, colMap } = headerInfo;
@@ -110,49 +118,38 @@ function syncMeleeEvents() {
     .map(([, label]) => `"${label}"`);
 
   if (missingCols.length > 0) {
-    log_("FATAL", `The following expected column headers were NOT found in the header row: ` +
-                  `[${missingCols.join(", ")}]. ` +
-                  `Check that each header exists in the sheet exactly as shown (case-insensitive). ` +
-                  `If a column was renamed, update EXPECTED_HEADERS in the config to match.`);
-    return;
+    fail_(`The following expected column headers were NOT found in the header row: ` +
+          `[${missingCols.join(", ")}]. ` +
+          `Check that each header exists in the sheet exactly as shown (case-insensitive). ` +
+          `If a column was renamed, update EXPECTED_HEADERS in the config to match.`);
   }
 
-  // --- Get or create calendar ---
-  let calendar;
-  try {
-    calendar = getOrCreateCalendar_(CALENDAR_NAME);
-  } catch (e) {
-    log_("FATAL", `Could not get or create Google Calendar "${CALENDAR_NAME}". ` +
-                  `Make sure the script has Calendar access. Error: ${e.message}`);
-    return;
-  }
+  // --- Open calendar ---
+  const calendar = getCalendar_();
 
   // --- Load all existing calendar events into a name→event map ---
   // This is the core of the idempotency strategy: we match by title.
-  const existingEventsMap = loadCalendarEventsMap_(calendar);
-  log_("INFO", `Loaded ${Object.keys(existingEventsMap).length} existing event(s) from calendar.`);
+  const { eventsByName, duplicates } = loadCalendarEvents_(calendar);
+  log_("INFO", `Loaded ${Object.keys(eventsByName).length} existing event(s) from calendar.`);
 
   // --- Read all data rows from the sheet ---
   const lastRow      = sheet.getLastRow();
   const firstDataRow = headerRowIndex + 2; // 1-indexed
 
-  if (firstDataRow > lastRow) {
-    log_("INFO", "No data rows found below the header row. Nothing to sync.");
-    return;
-  }
-
-  const numDataRows = lastRow - firstDataRow + 1;
+  // An empty tab still goes through the deletion guard below, which reports it
+  const numDataRows = Math.max(0, lastRow - firstDataRow + 1);
   const numCols     = sheet.getLastColumn();
-  const allData     = sheet.getRange(firstDataRow, 1, numDataRows, numCols).getValues();
+  const allData     = numDataRows ? sheet.getRange(firstDataRow, 1, numDataRows, numCols).getValues() : [];
 
-  log_("INFO", `Processing ${numDataRows} data row(s) (sheet rows ${firstDataRow}–${lastRow}).`);
+  log_("INFO", `Processing ${numDataRows} data row(s) from sheet row ${firstDataRow}.`);
 
   // Track which tournament names we've seen in the sheet this run,
   // so we can delete calendar events that are no longer present.
   const seenInSheet = new Set();
 
-  // Track duplicate tournament names — last one wins, but we log a warning.
-  const tournamentRowMap = {}; // name → first sheet row number seen
+  // Creating an event per duplicate row would leave extras behind, so only the last row counts
+  const lastRowByName = new Map(allData.map((row, i) => [cellStr_(row, colMap.TOURNAMENT), i]));
+  const timeZone = spreadsheet.getSpreadsheetTimeZone();
 
   let created = 0, updated = 0, skipped = 0, errors = 0;
 
@@ -180,25 +177,25 @@ function syncMeleeEvents() {
         skipped++; return;
       }
 
-      // Warn and skip rows missing a start date
-      if (!startRaw) {
-        log_("WARN", `Row ${sheetRow}: Skipping "${tournament}" — "Start Date" is empty. ` +
-                     `This event will be excluded until a start date is provided.`);
+      // Recorded before any validation so a half-edited row never deletes its event
+      seenInSheet.add(tournament);
+
+      if (lastRowByName.get(tournament) !== i) {
+        log_("WARN", `Row ${sheetRow}: Duplicate tournament name "${tournament}" — ` +
+                     `only row ${firstDataRow + lastRowByName.get(tournament)} is synced. ` +
+                     `Tournament names must be unique for the sync to work correctly.`);
         skipped++; return;
       }
 
-      // Warn about duplicate tournament names
-      if (tournamentRowMap[tournament] !== undefined) {
-        log_("WARN", `Row ${sheetRow}: Duplicate tournament name "${tournament}" — ` +
-                     `also seen at row ${tournamentRowMap[tournament]}. ` +
-                     `This row will overwrite the previous one in the calendar. ` +
-                     `Tournament names must be unique for the sync to work correctly.`);
+      // Warn and skip rows missing a start date
+      if (!startRaw) {
+        log_("WARN", `Row ${sheetRow}: Skipping "${tournament}" — "Start Date" is empty. ` +
+                     `Any existing event is left unchanged until a start date is provided.`);
+        skipped++; return;
       }
-      tournamentRowMap[tournament] = sheetRow;
-      seenInSheet.add(tournament);
 
       // Parse start date
-      let startDate = parseDate_(startRaw);
+      let startDate = parseDate_(startRaw, timeZone);
       if (!startDate) {
         log_("ERROR", `Row ${sheetRow}: Cannot sync "${tournament}" — ` +
                       `failed to parse Start Date: "${startRaw}" (type: ${typeof startRaw}). ` +
@@ -208,7 +205,7 @@ function syncMeleeEvents() {
       }
 
       // Parse end date (optional, falls back to same day as start)
-      let endDate = endRaw ? parseDate_(endRaw) : null;
+      let endDate = endRaw ? parseDate_(endRaw, timeZone) : null;
       if (endRaw && !endDate) {
         log_("WARN", `Row ${sheetRow}: Could not parse End Date "${endRaw}" for "${tournament}". ` +
                      `Treating as a single-day event.`);
@@ -237,7 +234,7 @@ function syncMeleeEvents() {
       const description = buildDescription_(startDate, endDate, region, subregion, city, organizer, startGG);
 
       // --- Match against existing calendar event by tournament name ---
-      const existing = existingEventsMap[tournament];
+      const existing = eventsByName[tournament];
 
       if (existing) {
         // Compare existing values — only write fields that have actually changed
@@ -285,14 +282,24 @@ function syncMeleeEvents() {
   });
 
   // --- Delete calendar events that are no longer in the sheet ---
-  // Any event in the calendar that wasn't seen in this run gets removed.
+  const stale = Object.entries(eventsByName)
+    .filter(([name]) => !seenInSheet.has(name))
+    .map(([, event]) => event)
+    .concat(duplicates);
+
+  const eventCount     = Object.keys(eventsByName).length + duplicates.length;
+  const deletionLimit  = Math.max(MAX_DELETIONS, Math.floor(eventCount * MAX_DELETION_FRACTION));
+  const sheetLooksEmpty = seenInSheet.size === 0 && stale.length > 0;
+  const refuseDeletion  = sheetLooksEmpty || stale.length > deletionLimit;
+
   let deleted = 0;
-  for (const [name, event] of Object.entries(existingEventsMap)) {
-    if (!seenInSheet.has(name)) {
+  if (!refuseDeletion) {
+    for (const event of stale) {
+      const name = event.getTitle();
       try {
         event.deleteEvent();
         deleted++;
-        log_("INFO", `Deleted stale calendar event: "${name}" (not found in sheet this run)`);
+        log_("INFO", `Deleted stale calendar event: "${name}"`);
       } catch (e) {
         log_("ERROR", `Failed to delete stale event "${name}": ${e.message}`);
         errors++;
@@ -305,10 +312,16 @@ function syncMeleeEvents() {
                `Created: ${created} | Updated: ${updated} | ` +
                `Deleted: ${deleted} | Skipped: ${skipped} | Errors: ${errors} =====`);
 
+  if (refuseDeletion) {
+    fail_(`Refused to delete ${stale.length} of ${eventCount} event(s): ` +
+          `${stale.map(e => `"${e.getTitle()}"`).join(", ")}. ` +
+          `Check the sheet. If the removal is intended, delete them by hand or raise MAX_DELETIONS.`);
+  }
+
   if (errors > 0) {
-    log_("WARN", `${errors} row(s) had errors. Review the [ERROR] log entries above. ` +
-                 `Common causes: unparseable dates, or column headers that no longer ` +
-                 `match EXPECTED_HEADERS in the script config.`);
+    fail_(`${errors} row(s) or event(s) had errors. Review the [ERROR] log entries above. ` +
+          `Common causes: unparseable dates, or column headers that no longer ` +
+          `match EXPECTED_HEADERS in the script config.`);
   }
 }
 
@@ -316,37 +329,28 @@ function syncMeleeEvents() {
 // ---- HELPERS ----------------------------------------------------------------
 
 /**
- * Loads this season's all-day events from the calendar
- * into a map of { eventTitle → CalendarEvent }.
+ * Loads this season's events, keyed by title. Any extra event sharing a title
+ * is returned separately so it can be cleaned up.
  *
- * If two calendar events share the same title (shouldn't happen in normal
- * operation), the last one wins and a warning is logged.
+ * Errors are not caught: an empty result would recreate every event.
  */
-function loadCalendarEventsMap_(calendar) {
+function loadCalendarEvents_(calendar) {
   const now    = new Date();
   const future = new Date(now.getFullYear() + CALENDAR_SCAN_YEARS_FORWARD, now.getMonth(), now.getDate());
 
-  let events;
-  try {
-    events = getSeasonEvents_(calendar, future);
-  } catch (e) {
-    log_("ERROR", `Failed to load events from calendar: ${e.message}`);
-    return {};
-  }
-
-  const map = {};
-  for (const event of events) {
+  const eventsByName = {};
+  const duplicates   = [];
+  for (const event of getSeasonEvents_(calendar, future)) {
     const title = event.getTitle();
-    if (map[title]) {
-      log_("WARN", `Duplicate calendar event found with title "${title}". ` +
-                   `This may be a leftover from a previous failed run. ` +
-                   `The older duplicate will be overwritten in the map; ` +
-                   `consider running resetCalendar() to clean up.`);
+    if (eventsByName[title]) {
+      log_("WARN", `Duplicate calendar event found with title "${title}".`);
+      duplicates.push(event);
+    } else {
+      eventsByName[title] = event;
     }
-    map[title] = event;
   }
 
-  return map;
+  return { eventsByName, duplicates };
 }
 
 /**
@@ -437,19 +441,15 @@ function fmtDate_(d) {
  * Handles: Date objects (from Sheets), serial numbers, and date strings.
  * Returns null if the value cannot be parsed.
  *
- * TIMEZONE NOTE: Google Sheets Date objects are midnight UTC, which in
- * negative-offset timezones (e.g. US Pacific, UTC-7) would appear as the
- * previous day if read with local-time methods (getFullYear etc.).
- * We always extract the calendar date using UTC methods, then reconstruct
- * as local midnight — so the date in the sheet matches the calendar event.
+ * TIMEZONE NOTE: a date cell is midnight in the spreadsheet's timezone, which
+ * can differ from the script's, so the calendar day is read in the former.
  */
-function parseDate_(raw) {
+function parseDate_(raw, timeZone) {
   if (!raw) return null;
 
   if (raw instanceof Date) {
     if (isNaN(raw.getTime())) return null;
-    // Use UTC accessors to read the intended calendar date
-    return new Date(raw.getUTCFullYear(), raw.getUTCMonth(), raw.getUTCDate());
+    return dateFromIso_(Utilities.formatDate(raw, timeZone, "yyyy-MM-dd"));
   }
 
   if (typeof raw === "number") {
@@ -461,29 +461,25 @@ function parseDate_(raw) {
 
   const s = String(raw).trim();
   if (!s) return null;
-  const attempt = new Date(s);
-  if (!isNaN(attempt.getTime())) {
-    // ISO strings (YYYY-MM-DD) parse as UTC midnight; use UTC accessors
-    return new Date(attempt.getUTCFullYear(), attempt.getUTCMonth(), attempt.getUTCDate());
-  }
+  // new Date() would read a bare ISO date as UTC midnight, which is the previous day in the Americas
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return dateFromIso_(s);
 
-  return null;
+  const attempt = new Date(s);
+  if (isNaN(attempt.getTime())) return null;
+  return new Date(attempt.getFullYear(), attempt.getMonth(), attempt.getDate());
 }
 
-/**
- * Returns an existing Google Calendar by name, or creates a new one.
- */
-function getOrCreateCalendar_(name) {
-  const existing = CalendarApp.getCalendarsByName(name);
-  if (existing.length > 0) {
-    log_("INFO", `Using existing calendar: "${name}"`);
-    return existing[0];
+function dateFromIso_(isoDate) {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  return new Date(year, month - 1, day);
+}
+
+function getCalendar_() {
+  const calendar = CalendarApp.getCalendarById(CALENDAR_ID);
+  if (!calendar) {
+    fail_(`Calendar "${CALENDAR_ID}" not found. Verify CALENDAR_ID and that this account can edit it.`);
   }
-  log_("INFO", `Calendar "${name}" not found — creating it.`);
-  return CalendarApp.createCalendar(name, {
-    summary: "Auto-synced Smash Bros Melee tournament events",
-    color:   CalendarApp.Color.CYAN,
-  });
+  return calendar;
 }
 
 /**
@@ -491,6 +487,11 @@ function getOrCreateCalendar_(name) {
  */
 function log_(level, message) {
   Logger.log(`[${level}] ${message}`);
+}
+
+function fail_(message) {
+  log_("FATAL", message);
+  throw new Error(message);
 }
 
 
@@ -506,17 +507,11 @@ function log_(level, message) {
 function resetCalendar() {
   log_("INFO", "Starting full calendar reset...");
 
-  const calendars = CalendarApp.getCalendarsByName(CALENDAR_NAME);
-  if (calendars.length === 0) {
-    log_("WARN", `Calendar "${CALENDAR_NAME}" not found — nothing to delete.`);
-    return;
-  }
-
-  const cal    = calendars[0];
+  const cal    = getCalendar_();
   const future = new Date(new Date().getFullYear() + 5, 0, 1);
   const events = getSeasonEvents_(cal, future);
 
   events.forEach(e => e.deleteEvent());
-  log_("INFO", `Deleted ${events.length} event(s) from "${CALENDAR_NAME}".`);
+  log_("INFO", `Deleted ${events.length} event(s) from "${cal.getName()}".`);
   log_("INFO", `Reset complete. Run syncMeleeEvents() to repopulate from the sheet.`);
 }
